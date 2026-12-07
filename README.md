@@ -26,6 +26,8 @@ permission in the channels where it's used.
 !tracker NVDA             # alert this channel when NVDA's signal changes
 !tracker remove NVDA      # stop tracking
 !tracker list             # everything being tracked
+!momentum                 # 12-1 momentum strategy: current holdings
+!momentum enable          # post the monthly rebalance in this channel
 !toxic @user 20           # toxicity score (1-100) of a user's recent chat
 !help                     # list all commands
 ```
@@ -46,8 +48,33 @@ permission in the channels where it's used.
 | `!review <ticker>` | Technical review — trend (50/200-day SMA, golden/death cross), momentum (1-mo, MACD), RSI, 52-week range, volume — rolled into a Buy/Hold/Sell verdict | Yahoo Finance |
 | `!signal <ticker>` | Timing call — combines trend regime with short-term state into buy now / buy the dip / take profits / sell now / wait, plus dip-buy, profit, and trend levels | Yahoo Finance |
 | `!tracker <ticker>` | Watch a ticker: a background loop re-checks its `!signal` call every 10 minutes and posts an alert in the channel where it was added whenever the call changes. `remove <ticker>` stops, `list` shows all | Yahoo Finance |
+| `!momentum [sub]` | 12-1 momentum rotation: current holdings with performance since the last rebalance. `enable` / `disable` the month-end post in this channel, `status`, `preview` (dry-run rebalance on the latest close) | NASDAQ screener + Yahoo Finance |
 | `!toxic @user [n]` | Scores the user's last n messages in the channel (default 20, max 25) for toxicity, 1-100, with the worst message flagged | Google Perspective API |
 | `!help` | List all commands | — |
+
+### `!momentum` details
+
+A monthly 12-1 momentum rotation. The bot only posts signals and never places
+trades.
+
+- **Universe:** US-listed common stocks (NASDAQ's stock screener, so no ETFs;
+  names containing Fund / ETF / ETN are dropped too) priced at least $10, with
+  20-day average dollar volume of at least $50M, closing above their own
+  200-day average.
+- **Rank:** return from 12 months ago to 1 month ago (t-252 to t-21 trading
+  days, dividend-adjusted). A second share class of the same company (GOOG and
+  GOOGL) is skipped.
+- **Hold:** top 10, 10% each. A stock already held stays while it ranks in the
+  top 20; open slots fill from the top of the ranking.
+- **Market filter:** if SPY closes below its 200-day average at month end,
+  everything goes to cash for the month.
+- **Schedule:** the last NYSE trading day of each month (holidays included),
+  scanned at 4:20pm ET with retries at 5:30 and 7:30pm. Orders are for the
+  next morning's open. Holdings update every month end; the post goes to the
+  channel where `!momentum enable` was run.
+- A scan covers about 2,000 stocks and takes roughly a minute. If the bot
+  missed a month end, `!momentum` rebuilds holdings from the latest month-end
+  close. State lives in `momentum_state.json` (git-ignored).
 
 ### `!toxic` details
 
@@ -169,6 +196,7 @@ python market.py NVDA
 
 - `bot.py` — gateway listener; replies in the originating channel.
 - `market.py` — Yahoo Finance quote lookup (importable / runnable standalone).
+- `momentum.py` — 12-1 momentum scan, NYSE calendar, and holdings state.
 - `.env.example` — config template.
 
 ## Notes

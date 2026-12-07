@@ -23,9 +23,12 @@ import discord
 from discord.ext import tasks
 from dotenv import load_dotenv
 
+import momentum
 import strategy
 import tracker
 from facts import NoFactAvailable, get_random_fact
+from concurrent.futures import ThreadPoolExecutor
+
 from market import Quote, TickerNotFound, get_quote
 from movers import MoversUnavailable, get_movers
 from odds import american
@@ -51,6 +54,7 @@ REVIEW_COMMAND = os.environ.get("REVIEW_COMMAND", "!review")
 SIGNAL_COMMAND = os.environ.get("SIGNAL_COMMAND", "!signal")
 TRACKER_COMMAND = os.environ.get("TRACKER_COMMAND", "!tracker")
 TOXIC_COMMAND = os.environ.get("TOXIC_COMMAND", "!toxic")
+MOMENTUM_COMMAND = os.environ.get("MOMENTUM_COMMAND", "!momentum")
 HELP_COMMAND = os.environ.get("HELP_COMMAND", "!help")
 TRACKER_INTERVAL_MIN = int(os.environ.get("TRACKER_INTERVAL_MIN", "10"))
 PERSPECTIVE_API_KEY = os.environ.get("PERSPECTIVE_API_KEY", "")
@@ -62,6 +66,13 @@ MARKET_TZ = ZoneInfo("America/New_York")
 SIGNAL_WEEKDAY = 4  # Friday
 # Shortly after the 4:00pm ET close (Yahoo needs a few minutes to settle).
 SIGNAL_TIME = datetime.time(hour=16, minute=15, tzinfo=MARKET_TZ)
+# Month-end momentum run: after the close, with two later retries in case
+# Yahoo hasn't settled the closing bars yet.
+MOMENTUM_TIMES = [
+    datetime.time(hour=16, minute=20, tzinfo=MARKET_TZ),
+    datetime.time(hour=17, minute=30, tzinfo=MARKET_TZ),
+    datetime.time(hour=19, minute=30, tzinfo=MARKET_TZ),
+]
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
 WEBHOOK_USERNAME = os.environ.get("WEBHOOK_USERNAME", "Market Bot")
 MAX_TICKERS = 5
@@ -281,6 +292,7 @@ def help_embed() -> discord.Embed:
         (f"{REVIEW_COMMAND} <ticker>", "Technical review: trend, momentum, RSI, MACD — with a Buy/Hold/Sell read."),
         (f"{SIGNAL_COMMAND} <ticker>", "Timing call: buy now, buy the dip, take profits, or sell — with price levels."),
         (f"{TRACKER_COMMAND} <ticker>", "Alert here when a ticker's signal changes (checked every 10 min). Also: remove, list."),
+        (MOMENTUM_COMMAND, "12-1 momentum strategy: current holdings. Also: enable, disable, status, preview."),
         (f"{TOXIC_COMMAND} @user [n]", "Score a user's recent chat 1-100 for toxicity (Perspective API)."),
         (HELP_COMMAND, "Show this list of commands."),
     ]
@@ -804,6 +816,296 @@ async def weekly_signal() -> None:
     await send(channel, content=sig.headline(), embeds=[signal_embed(sig, dry_run=False)])
 
 
+# --------------------------------------------------------------------------
+# 12-1 momentum rotation
+
+_momentum_lock = asyncio.Lock()  # one universe scan at a time
+
+
+def _fmt_day(iso: str) -> str:
+    return datetime.date.fromisoformat(iso).strftime("%a %b %d, %Y")
+
+
+def _rank_table(rows: list, extra_headers: tuple = ()) -> str:
+    """rows: (rank, symbol, ret_12_1, *extra columns as strings)."""
+    head = f"{'#':>2}  {'Symbol':<6} {'12-1':>7}"
+    if extra_headers:
+        head += "  " + "  ".join(extra_headers)
+    lines = [head]
+    for rank, sym, ret, *extra in rows:
+        line = f"{rank:>2}  {sym:<6} {ret:>+7.0%}"
+        if extra:
+            line += "  " + "  ".join(extra)
+        lines.append(line)
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def momentum_holdings_embed(state: dict, prices: dict) -> discord.Embed:
+    last = state.get("last_rebalance")
+    today = datetime.datetime.now(MARKET_TZ).date()
+    nxt = momentum.next_rebalance_date(today, last)
+    holdings = state.get("holdings") or []
+    spy = f"SPY {state.get('spy_close', 0):,.2f} vs 200-day {state.get('spy_sma200', 0):,.2f}"
+
+    if state.get("in_cash") or not holdings:
+        embed = discord.Embed(
+            title="Momentum: 100% cash",
+            description=(
+                f"SPY closed below its 200-day average at the {_fmt_day(last)} "
+                f"month end ({spy}), so the strategy sits in cash this month."
+            ),
+            color=GREY,
+        )
+        watch = state.get("watchlist") or []
+        if watch:
+            embed.add_field(
+                name="Top of the ranking (would be bought if the filter clears)",
+                value=_rank_table([(w["rank"], w["symbol"], w["ret_12_1"]) for w in watch]),
+                inline=False,
+            )
+    else:
+        rows, moves = [], []
+        for h in holdings:
+            now = prices.get(h["symbol"])
+            if now:
+                chg = now / h["ref_price"] - 1
+                moves.append(chg)
+                extra = [f"{now:>9,.2f}", f"{chg:>+6.1%}"]
+            else:
+                extra = [f"{'n/a':>9}", f"{'':>6}"]
+            rows.append((h["rank"], h["symbol"], h["ret_12_1"], *extra))
+        embed = discord.Embed(
+            title=f"Momentum holdings — {len(holdings)} stocks, equal weight",
+            description=f"Set at the {_fmt_day(last)} close · market filter on ({spy}).",
+            color=GREEN,
+        )
+        embed.add_field(
+            name="Holdings — 10% each (12-1 = ranking return)",
+            value=_rank_table(rows, (f"{'Price':>9}", f"{'Since':>6}")),
+            inline=False,
+        )
+        if moves:
+            avg = sum(moves) / len(moves)
+            embed.add_field(
+                name="Portfolio since rebalance",
+                value=f"{avg:+.2%} (equal weight, vs. rebalance-day close)",
+                inline=False,
+            )
+    embed.add_field(
+        name="Next rebalance",
+        value=f"{nxt.strftime('%a %b %d')} close · orders for the "
+        f"{momentum.next_trading_day(nxt).strftime('%a %b %d')} open",
+        inline=False,
+    )
+    embed.set_footer(text="12-1 momentum rotation · signal, not financial advice")
+    return embed
+
+
+def momentum_rebalance_embed(reb: momentum.Rebalance, *, dry_run: bool) -> discord.Embed:
+    day = _fmt_day(reb.as_of)
+    spy = f"SPY {reb.spy_close:,.2f} vs 200-day {reb.spy_sma200:,.2f} ({reb.spy_distance_pct:+.1f}%)"
+    if reb.risk_on:
+        title = f"Momentum rebalance — {day}"
+        desc = f"Market filter on: {spy}."
+        color = GREEN
+    else:
+        title = f"Momentum: move to cash — {day}" if reb.sells else f"Momentum: stay in cash — {day}"
+        desc = f"Market filter off: {spy}. Holding cash for the month."
+        color = GREY
+    embed = discord.Embed(
+        title=("[preview] " if dry_run else "") + title, description=desc, color=color
+    )
+    if reb.sells:
+        embed.add_field(
+            name=f"Sell ({len(reb.sells)})",
+            value="\n".join(f"{s} — {why}" for s, why in reb.sells),
+            inline=False,
+        )
+    if reb.buys:
+        embed.add_field(name=f"Buy ({len(reb.buys)})", value=" ".join(reb.buys), inline=False)
+    if reb.holds:
+        embed.add_field(name=f"Keep ({len(reb.holds)})", value=" ".join(reb.holds), inline=False)
+    if reb.holdings:
+        embed.add_field(
+            name="Target portfolio — 10% each",
+            value=_rank_table(
+                [(c.rank, c.symbol, c.ret_12_1, f"{c.close:>9,.2f}") for c in reb.holdings],
+                (f"{'Close':>9}",),
+            ),
+            inline=False,
+        )
+    elif reb.ranked:
+        embed.add_field(
+            name="Top of the ranking (not bought while in cash)",
+            value=_rank_table([(c.rank, c.symbol, c.ret_12_1) for c in reb.ranked[:10]]),
+            inline=False,
+        )
+    open_day = momentum.next_trading_day(datetime.date.fromisoformat(reb.as_of))
+    footer = (
+        f"Orders for the {open_day.strftime('%a %b %d')} open · "
+        f"{reb.eligible} of {reb.scanned} stocks passed the filters · "
+        "signal, not financial advice"
+    )
+    if dry_run:
+        footer += " · dry run, holdings unchanged"
+    embed.set_footer(text=footer)
+    return embed
+
+
+def _current_prices(symbols: list) -> dict:
+    def one(sym):
+        try:
+            return sym, get_quote(sym).price
+        except Exception:
+            return sym, None
+
+    with ThreadPoolExecutor(5) as ex:
+        return dict(ex.map(one, symbols))
+
+
+def _momentum_failed(what: str) -> discord.Embed:
+    return discord.Embed(
+        title=f"Momentum {what} failed",
+        description="Couldn't fetch market data — try again in a few minutes.",
+        color=GREY,
+    )
+
+
+async def handle_momentum(channel, arg_str: str = "") -> None:
+    sub = arg_str.strip().lower()
+    state = momentum.load_state()
+    today = datetime.datetime.now(MARKET_TZ).date()
+
+    if sub in ("", "holdings"):
+        seed_day = momentum.previous_month_end(today)
+        if (state.get("last_rebalance") or "") < seed_day.isoformat():
+            # First run (or a missed month end): build holdings as of the most
+            # recent month-end close.
+            if _momentum_lock.locked():
+                await send(channel, content="A momentum scan is already running — try again in a minute.")
+                return
+            await send(
+                channel,
+                content=f"Building holdings from the {seed_day.strftime('%b %d')} month-end "
+                "close — scanning ~2,000 stocks, about a minute…",
+            )
+            async with _momentum_lock:
+                try:
+                    reb = await asyncio.to_thread(momentum.scan, state, seed_day)
+                except Exception as exc:
+                    print(f"momentum seed failed: {exc!r}")
+                    await send(channel, embeds=[_momentum_failed("scan")])
+                    return
+                momentum.commit(state, reb)
+        syms = [] if state.get("in_cash") else [h["symbol"] for h in state.get("holdings", [])]
+        prices = await asyncio.to_thread(_current_prices, syms) if syms else {}
+        await send(channel, embeds=[momentum_holdings_embed(state, prices)])
+
+    elif sub == "enable":
+        state["enabled"] = True
+        state["channel_id"] = channel.id
+        momentum.save_state(state)
+        nxt = momentum.next_rebalance_date(today, state.get("last_rebalance"))
+        await send(
+            channel,
+            content=(
+                "Monthly momentum signal **enabled** — I'll post the rebalance in this "
+                f"channel after the close on the last trading day of each month. "
+                f"Next: {nxt.strftime('%A %b %d')}."
+            ),
+        )
+    elif sub == "disable":
+        state["enabled"] = False
+        momentum.save_state(state)
+        await send(
+            channel,
+            content="Monthly momentum posts **disabled** (holdings still update each month end).",
+        )
+    elif sub == "status":
+        nxt = momentum.next_rebalance_date(today, state.get("last_rebalance"))
+        held = state.get("holdings") or []
+        position = (
+            "cash (market filter)"
+            if state.get("in_cash")
+            else (" ".join(h["symbol"] for h in held) or "(none yet)")
+        )
+        lines = [
+            f"Posts: {'**enabled**' if state.get('enabled') else '**disabled**'}",
+            f"Position: {position}",
+            f"Last rebalance: {state.get('last_rebalance') or 'never'}",
+            f"Next rebalance: {nxt.strftime('%A %b %d')} after the close",
+        ]
+        await send(channel, content="\n".join(lines))
+    elif sub in ("preview", "check"):
+        if _momentum_lock.locked():
+            await send(channel, content="A momentum scan is already running — try again in a minute.")
+            return
+        await send(
+            channel,
+            content="Running a dry-run rebalance on the latest close — scanning ~2,000 stocks, about a minute…",
+        )
+        async with _momentum_lock:
+            try:
+                reb = await asyncio.to_thread(momentum.scan, state)
+            except Exception as exc:
+                print(f"momentum preview failed: {exc!r}")
+                await send(channel, embeds=[_momentum_failed("preview")])
+                return
+        await send(channel, embeds=[momentum_rebalance_embed(reb, dry_run=True)])
+    else:
+        await send(
+            channel,
+            content=f"Usage: `{MOMENTUM_COMMAND}` for holdings, or "
+            f"`{MOMENTUM_COMMAND} enable | disable | status | preview`",
+        )
+
+
+@tasks.loop(time=MOMENTUM_TIMES)
+async def monthly_momentum() -> None:
+    now = datetime.datetime.now(MARKET_TZ)
+    today = now.date()
+    if today != momentum.last_trading_day_of_month(today.year, today.month):
+        return
+    state = momentum.load_state()
+    if state.get("last_rebalance") == today.isoformat():
+        return  # already done (earlier slot succeeded)
+    final_try = now.hour >= MOMENTUM_TIMES[-1].hour
+    async with _momentum_lock:
+        try:
+            reb = await asyncio.to_thread(momentum.scan, state, today, require_fresh=True)
+        except Exception as exc:
+            print(f"monthly momentum failed: {exc!r}")
+            reb = None
+        if reb is not None:
+            state = momentum.load_state()  # pick up enable/disable during the scan
+            momentum.commit(state, reb)
+    if not state.get("enabled") or not state.get("channel_id"):
+        return
+    if reb is None and not final_try:
+        return  # a later slot will retry
+    channel = client.get_channel(state["channel_id"])
+    if channel is None:
+        try:
+            channel = await client.fetch_channel(state["channel_id"])
+        except discord.HTTPException:
+            print("monthly momentum: channel unavailable")
+            return
+    if reb is None:
+        await send(
+            channel,
+            embeds=[
+                discord.Embed(
+                    title="Momentum rebalance failed",
+                    description="Couldn't fetch month-end market data. Run "
+                    f"`{MOMENTUM_COMMAND}` tomorrow to rebuild holdings from today's close.",
+                    color=GREY,
+                )
+            ],
+        )
+        return
+    await send(channel, content=reb.headline(), embeds=[momentum_rebalance_embed(reb, dry_run=False)])
+
+
 async def send(
     channel: discord.abc.Messageable,
     *,
@@ -834,12 +1136,14 @@ async def on_ready() -> None:
         f"'{COMMAND_PREFIX} <TICKER>', '{TRENDERS_COMMAND}', '{FACT_COMMAND}', "
         f"'{SOCCER_COMMAND}', '{WORLDCUP_COMMAND}', '{STATS_COMMAND}', "
         f"'{STRATEGY_COMMAND}', '{REVIEW_COMMAND}', '{SIGNAL_COMMAND}', "
-        f"'{TRACKER_COMMAND}', '{TOXIC_COMMAND}'"
+        f"'{TRACKER_COMMAND}', '{TOXIC_COMMAND}', '{MOMENTUM_COMMAND}'"
     )
     if not weekly_signal.is_running():
         weekly_signal.start()
     if not tracker_loop.is_running():
         tracker_loop.start()
+    if not monthly_momentum.is_running():
+        monthly_momentum.start()
 
 
 async def handle_price(channel, arg_str: str) -> None:
@@ -988,6 +1292,8 @@ async def on_message(message: discord.Message) -> None:
         await handle_signal(channel, content[len(SIGNAL_COMMAND):])
     elif matches(lower, TRACKER_COMMAND.lower()):
         await handle_tracker(channel, content[len(TRACKER_COMMAND):])
+    elif matches(lower, MOMENTUM_COMMAND.lower()):
+        await handle_momentum(channel, content[len(MOMENTUM_COMMAND):])
     elif matches(lower, TOXIC_COMMAND.lower()):
         await handle_toxic(message, content[len(TOXIC_COMMAND):])
     elif matches(lower, STATS_COMMAND.lower()):
